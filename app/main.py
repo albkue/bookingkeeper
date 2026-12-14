@@ -4,13 +4,13 @@ from datetime import datetime, timedelta, timezone, date
 from decimal import Decimal, InvalidOperation
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Depends, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select, delete, func
 from sqlalchemy.exc import IntegrityError
-from . import db
-from .db import Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
+from . import db, invoice
+from .db import Invoice, Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
 
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TG_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
@@ -39,6 +39,7 @@ T = {
     "stock_empty": "មិនទាន់មានទំនិញ",
     "nolink": "គ្មានការទូទាត់ KHQR ដែលមិនទាន់ភ្ជាប់ទំនិញ",
     "linked": "ភ្ជាប់ការទូទាត់ {amt} {cur} ជាមួយ {name} ×{n}។ នៅសល់ {qty}",
+    "noinvoice": "មិនទាន់មានការលក់សម្រាប់បង្កើតវិក្កយបត្រ",
     "deleted": "ទិន្នន័យត្រូវបានលុបរួចរាល់",
 }
 
@@ -97,6 +98,12 @@ def record_payment(s, shop: Shop, source, ref, minor, cur, when=None):
     except IntegrityError:
         return None
     return sale
+
+async def tg_send_pdf(chat_id, name, data: bytes):
+    if not TG_TOKEN: return
+    async with httpx.AsyncClient(timeout=20) as c:
+        await c.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument", data={"chat_id": chat_id},
+                     files={"document": (name, data, "application/pdf")})
 
 async def tg_send(chat_id, text):
     if not TG_TOKEN: return
@@ -162,6 +169,14 @@ def get_stock(shop: Shop = Depends(auth)):
         return [{"name": p.name, "qty": p.stock_qty, "low": p.stock_qty <= p.low_stock_threshold}
                 for p in s.scalars(select(Product).where(Product.shop_id == shop.id).order_by(Product.name))]
 
+@app.get("/invoice/{sale_id}.pdf")
+def get_invoice(sale_id: int, shop: Shop = Depends(auth)):
+    with db.Session() as s:
+        inv = invoice.get_or_create(s, shop.id, sale_id)
+        if not inv: raise HTTPException(404)
+        pdf = invoice.render(s, shop, inv); s.commit()
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{inv.number}.pdf"'})
+
 @app.get("/export.csv", response_class=PlainTextResponse)
 def export(shop: Shop = Depends(auth)):
     out = io.StringIO(); w = csv.writer(out); w.writerow(["time_phnom_penh", "amount", "currency", "method"])
@@ -172,7 +187,7 @@ def export(shop: Shop = Depends(auth)):
 
 def delete_shop(s, shop_id):
     s.execute(delete(SaleItem).where(SaleItem.sale_id.in_(select(Sale.id).where(Sale.shop_id == shop_id))))
-    for m in (Sale, Product, PaymentEvent, Consent): s.execute(delete(m).where(m.shop_id == shop_id))
+    for m in (Invoice, Sale, Product, PaymentEvent, Consent): s.execute(delete(m).where(m.shop_id == shop_id))
     s.execute(delete(Shop).where(Shop.id == shop_id))
     s.execute(delete(AuditLog).where(AuditLog.shop_id == shop_id))
     audit(s, None, "shop_deleted")  # non-personal record only. ponytail: immediate hard delete; add soft-delete window if required
@@ -256,8 +271,16 @@ async def telegram(req: Request, x_telegram_bot_api_secret_token: str = Header("
     m = (await req.json()).get("message") or {}
     if not m.get("text") or not m.get("from"): return {"ok": True}
     with db.Session() as s:
-        reply = handle(s, m["from"]["id"], m["text"]); s.commit()
-    await tg_send(m["chat"]["id"], reply)
+        uid, text = m["from"]["id"], m["text"]
+        pdf = None
+        if text.split()[0].split("@")[0].lower() == "/invoice":
+            shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
+            sale = shop and s.scalar(select(Sale).where(Sale.shop_id == shop.id).order_by(Sale.created_at.desc(), Sale.id.desc()).limit(1))
+            if sale:
+                inv = invoice.get_or_create(s, shop.id, sale.id); pdf = (inv.number, invoice.render(s, shop, inv))
+        reply = T["noinvoice"] if text.startswith("/invoice") and not pdf else (None if pdf else handle(s, uid, text)); s.commit()
+    if pdf: await tg_send_pdf(m["chat"]["id"], pdf[0] + ".pdf", pdf[1])
+    else: await tg_send(m["chat"]["id"], reply)
     return {"ok": True}
 
 app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "..", "static"), html=True))

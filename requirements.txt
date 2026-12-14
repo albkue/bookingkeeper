@@ -4,3 +4,5 @@ sqlalchemy>=2.0
 httpx
 psycopg[binary]
 pytest
+fpdf2
+uharfbuzz

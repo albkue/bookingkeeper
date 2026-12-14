@@ -37,5 +37,11 @@ def test_flow():
     assert c.post("/telegram", json={}).status_code == 403
     assert "TX1" not in c.get("/export.csv", headers=H).text and "cash" in c.get("/export.csv", headers=H).text
     with db.Session() as s:
+        sid = s.query(db.Sale).filter_by(method="khqr").first().id
+    r = c.get(f"/invoice/{sid}.pdf", headers=H)
+    assert r.content[:4] == b"%PDF" and "INV-00001" in r.headers["content-disposition"]
+    assert c.get(f"/invoice/{sid}.pdf", headers=H).headers["content-disposition"] == r.headers["content-disposition"]  # stable number
+    assert c.get("/invoice/9999.pdf", headers=H).status_code == 404
+    with db.Session() as s:
         handle(s, 1, "/delete"); assert "លុប" in handle(s, 1, "/delete"); s.commit()
     assert c.get("/summary", headers=H).status_code == 401
