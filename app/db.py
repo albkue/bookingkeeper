@@ -77,6 +77,22 @@ class Invoice(Base):
     number: Mapped[str] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
+class VerificationRequest(Base):
+    """Screenshot check. Raw image is never stored: only phash + extracted fields (data minimisation)."""
+    __tablename__ = "verification_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id"), index=True)
+    phash: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    verdict: Mapped[str] = mapped_column(String(12))  # verified | review | suspicious
+    reasons: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of reason codes
+    matched_event_id: Mapped[int | None] = mapped_column(ForeignKey("payment_events.id"), nullable=True)
+    label: Mapped[str | None] = mapped_column(String(10), nullable=True)  # genuine | fake (merchant feedback)
+    rules_version: Mapped[str] = mapped_column(String(10), default="r1")
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id: Mapped[int] = mapped_column(primary_key=True)

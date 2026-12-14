@@ -6,3 +6,5 @@ psycopg[binary]
 pytest
 fpdf2
 uharfbuzz
+imagehash
+pytesseract

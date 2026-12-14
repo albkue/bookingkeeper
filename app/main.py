@@ -9,8 +9,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select, delete, func
 from sqlalchemy.exc import IntegrityError
-from . import db, invoice
-from .db import Invoice, Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
+from . import db, invoice, verify
+from .db import VerificationRequest, Invoice, Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
 
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TG_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
@@ -40,6 +40,9 @@ T = {
     "nolink": "គ្មានការទូទាត់ KHQR ដែលមិនទាន់ភ្ជាប់ទំនិញ",
     "linked": "ភ្ជាប់ការទូទាត់ {amt} {cur} ជាមួយ {name} ×{n}។ នៅសល់ {qty}",
     "noinvoice": "មិនទាន់មានការលក់សម្រាប់បង្កើតវិក្កយបត្រ",
+    "agreed_shots": "បានយល់ព្រមឱ្យពិនិត្យរូបថតការទូទាត់។ ផ្ញើរូបថត (ចំណងជើង = ចំនួនទឹកប្រាក់ ប្រសិនបើចង់)។ មិនរក្សារូបថតទេ រក្សាតែលេខកូដរូប និងព័ត៌មានដែលអាន។",
+    "need_shots": "សូមផ្ញើ /agreeshots ជាមុនសិន",
+    "label_ok": "បានកត់ត្រាមតិរបស់អ្នក",
     "deleted": "ទិន្នន័យត្រូវបានលុបរួចរាល់",
 }
 
@@ -64,8 +67,8 @@ def day_bounds(d: date):
 def audit(s, shop_id, action, detail=""):
     s.add(AuditLog(shop_id=shop_id, action=action, detail=detail))
 
-def has_consent(s, shop_id) -> bool:
-    return s.scalar(select(Consent.id).where(Consent.shop_id == shop_id, Consent.revoked_at.is_(None))) is not None
+def has_consent(s, shop_id, scope="read_payments") -> bool:
+    return s.scalar(select(Consent.id).where(Consent.shop_id == shop_id, Consent.scope == scope, Consent.revoked_at.is_(None))) is not None
 
 def summary(s, shop_id, d: date) -> dict:
     a, b = day_bounds(d)
@@ -105,10 +108,19 @@ async def tg_send_pdf(chat_id, name, data: bytes):
         await c.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument", data={"chat_id": chat_id},
                      files={"document": (name, data, "application/pdf")})
 
-async def tg_send(chat_id, text):
+async def tg_send(chat_id, text, buttons=None):
     if not TG_TOKEN: return
+    body = {"chat_id": chat_id, "text": text}
+    if buttons: body["reply_markup"] = {"inline_keyboard": [[{"text": a, "callback_data": b} for a, b in buttons]]}
     async with httpx.AsyncClient(timeout=10) as c:
-        await c.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={"chat_id": chat_id, "text": text})
+        await c.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json=body)
+
+async def tg_download(file_id) -> bytes | None:
+    if not TG_TOKEN: return None
+    async with httpx.AsyncClient(timeout=20) as c:
+        f = (await c.get(f"https://api.telegram.org/bot{TG_TOKEN}/getFile", params={"file_id": file_id})).json()
+        if not f.get("ok"): return None
+        return (await c.get(f"https://api.telegram.org/file/bot{TG_TOKEN}/{f['result']['file_path']}")).content
 
 
 async def daily_loop():
@@ -187,7 +199,7 @@ def export(shop: Shop = Depends(auth)):
 
 def delete_shop(s, shop_id):
     s.execute(delete(SaleItem).where(SaleItem.sale_id.in_(select(Sale.id).where(Sale.shop_id == shop_id))))
-    for m in (Invoice, Sale, Product, PaymentEvent, Consent): s.execute(delete(m).where(m.shop_id == shop_id))
+    for m in (VerificationRequest, Invoice, Sale, Product, PaymentEvent, Consent): s.execute(delete(m).where(m.shop_id == shop_id))
     s.execute(delete(Shop).where(Shop.id == shop_id))
     s.execute(delete(AuditLog).where(AuditLog.shop_id == shop_id))
     audit(s, None, "shop_deleted")  # non-personal record only. ponytail: immediate hard delete; add soft-delete window if required
@@ -246,6 +258,10 @@ def handle(s, uid: int, text: str) -> str:
         if not has_consent(s, shop.id):
             s.add(Consent(shop_id=shop.id, scope="read_payments")); audit(s, shop.id, "consent_granted")
         return T["agreed"]
+    if cmd == "/agreeshots":
+        if not has_consent(s, shop.id, "screenshots"):
+            s.add(Consent(shop_id=shop.id, scope="screenshots")); audit(s, shop.id, "consent_screenshots")
+        return T["agreed_shots"]
     if cmd == "/key": return T["key"].format(k=shop.api_key)
     if cmd == "/delete":
         if uid not in PENDING_DELETE:
@@ -264,23 +280,56 @@ def handle(s, uid: int, text: str) -> str:
     if cmd == "/today": return summary_msg(s, shop.id, datetime.now(PP).date())
     return T["agreed"]
 
+def check_photo(s, uid: int, image: bytes, caption: str):
+    """Returns (text, buttons)."""
+    shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
+    if not shop: return T["noshop"], None
+    if not has_consent(s, shop.id, "screenshots"): return T["need_shots"], None
+    try: expected = to_minor(caption.split()[0]) if caption.strip() else None
+    except ValueError: expected = None
+    req = verify.verify(s, shop, image, expected); audit(s, shop.id, "verify", f"{req.id}:{req.verdict}:{req.rules_version}")
+    return verify.message(req), [("✅ ពិតប្រាកដ", f"lbl:genuine:{req.id}"), ("❌ ក្លែងក្លាយ", f"lbl:fake:{req.id}")]
+
+def set_label(s, uid: int, label: str, req_id: int) -> str:
+    shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
+    req = shop and s.scalar(select(VerificationRequest).where(VerificationRequest.id == req_id, VerificationRequest.shop_id == shop.id))
+    if req and label in ("genuine", "fake"): req.label = label
+    return T["label_ok"]
+
 @app.post("/telegram")
 async def telegram(req: Request, x_telegram_bot_api_secret_token: str = Header("")):
     if not TG_SECRET or not secrets.compare_digest(x_telegram_bot_api_secret_token, TG_SECRET):
         raise HTTPException(403)
-    m = (await req.json()).get("message") or {}
-    if not m.get("text") or not m.get("from"): return {"ok": True}
+    upd = await req.json()
+    if cb := upd.get("callback_query"):
+        try: _, label, rid = cb["data"].split(":"); rid = int(rid)
+        except (ValueError, KeyError): return {"ok": True}
+        with db.Session() as s: reply = set_label(s, cb["from"]["id"], label, rid); s.commit()
+        await tg_send(cb["message"]["chat"]["id"], reply)
+        return {"ok": True}
+    m = upd.get("message") or {}
+    if not m.get("from"): return {"ok": True}
+    chat, uid = m["chat"]["id"], m["from"]["id"]
+    if m.get("photo"):
+        img = await tg_download(m["photo"][-1]["file_id"])
+        with db.Session() as s:
+            text, buttons = check_photo(s, uid, img, m.get("caption", "")) if img else (T["bad"], None); s.commit()
+        await tg_send(chat, text, buttons)
+        return {"ok": True}
+    if not m.get("text"): return {"ok": True}
+    text = m["text"]
     with db.Session() as s:
-        uid, text = m["from"]["id"], m["text"]
         pdf = None
         if text.split()[0].split("@")[0].lower() == "/invoice":
             shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
             sale = shop and s.scalar(select(Sale).where(Sale.shop_id == shop.id).order_by(Sale.created_at.desc(), Sale.id.desc()).limit(1))
             if sale:
                 inv = invoice.get_or_create(s, shop.id, sale.id); pdf = (inv.number, invoice.render(s, shop, inv))
-        reply = T["noinvoice"] if text.startswith("/invoice") and not pdf else (None if pdf else handle(s, uid, text)); s.commit()
-    if pdf: await tg_send_pdf(m["chat"]["id"], pdf[0] + ".pdf", pdf[1])
-    else: await tg_send(m["chat"]["id"], reply)
+            reply = None if pdf else T["noinvoice"]
+        else: reply = handle(s, uid, text)
+        s.commit()
+    if pdf: await tg_send_pdf(chat, pdf[0] + ".pdf", pdf[1])
+    else: await tg_send(chat, reply)
     return {"ok": True}
 
 app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "..", "static"), html=True))
