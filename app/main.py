@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select, delete, func
 from sqlalchemy.exc import IntegrityError
-from . import db, invoice, verify
+from . import db, invoice, verify, insights
 from .db import VerificationRequest, Invoice, Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
 
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -43,6 +43,8 @@ T = {
     "agreed_shots": "បានយល់ព្រមឱ្យពិនិត្យរូបថតការទូទាត់។ ផ្ញើរូបថត (ចំណងជើង = ចំនួនទឹកប្រាក់ ប្រសិនបើចង់)។ មិនរក្សារូបថតទេ រក្សាតែលេខកូដរូប និងព័ត៌មានដែលអាន។",
     "need_shots": "សូមផ្ញើ /agreeshots ជាមុនសិន",
     "label_ok": "បានកត់ត្រាមតិរបស់អ្នក",
+    "ins_on": "បើកសេចក្តីសង្ខេបប្រចាំសប្តាហ៍ (រាល់ថ្ងៃអាទិត្យ)។ /insights ដើម្បីមើលឥឡូវ",
+    "ins_off": "បានបិទសេចក្តីសង្ខេបប្រចាំសប្តាហ៍",
     "deleted": "ទិន្នន័យត្រូវបានលុបរួចរាល់",
 }
 
@@ -86,7 +88,8 @@ def low_stock(s, shop_id):
 
 def summary_msg(s, shop_id, d: date) -> str:
     low = "\n".join(T["low"].format(name=p.name, qty=p.stock_qty) for p in low_stock(s, shop_id))
-    return summary_text(summary(s, shop_id, d)) + ("\n\n" + low if low else "")
+    an = insights.anomaly_text(s, shop_id, d)
+    return summary_text(summary(s, shop_id, d)) + ("\n\n" + low if low else "") + ("\n\n" + an if an else "")
 
 def record_payment(s, shop: Shop, source, ref, minor, cur, when=None):
     """Idempotent: returns Sale, or None when duplicate."""
@@ -134,6 +137,8 @@ async def daily_loop():
                 for sh in s.scalars(select(Shop)):
                     if has_consent(s, sh.id):
                         await tg_send(sh.owner_telegram_id, summary_msg(s, sh.id, n.date()))
+                    if n.weekday() == 6 and has_consent(s, sh.id, "insights"):  # weekly digest on Sunday
+                        await tg_send(sh.owner_telegram_id, insights.digest(s, sh.id, n.date()))
 
 @asynccontextmanager
 async def lifespan(_):
@@ -188,6 +193,11 @@ def get_invoice(sale_id: int, shop: Shop = Depends(auth)):
         if not inv: raise HTTPException(404)
         pdf = invoice.render(s, shop, inv); s.commit()
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{inv.number}.pdf"'})
+
+@app.get("/forecast")
+def get_forecast(shop: Shop = Depends(auth)):
+    with db.Session() as s:
+        return insights.forecast(s, shop.id, datetime.now(PP).date())
 
 @app.get("/export.csv", response_class=PlainTextResponse)
 def export(shop: Shop = Depends(auth)):
@@ -276,6 +286,14 @@ def handle(s, uid: int, text: str) -> str:
         except (IndexError, ValueError): return T["bad"]
         s.add(Sale(shop_id=shop.id, amount=minor, currency=cur, method="cash")); audit(s, shop.id, "cash_sale")
         return T["cash"].format(amt=fmt(minor, cur), cur=cur)
+    if cmd == "/insights":
+        if arg == "on":
+            if not has_consent(s, shop.id, "insights"): s.add(Consent(shop_id=shop.id, scope="insights"))
+            return T["ins_on"]
+        if arg == "off":
+            for c in s.scalars(select(Consent).where(Consent.shop_id == shop.id, Consent.scope == "insights", Consent.revoked_at.is_(None))): c.revoked_at = db.now()
+            return T["ins_off"]
+        return insights.digest(s, shop.id, datetime.now(PP).date())
     if cmd in ("/product", "/sell", "/restock", "/stock", "/link"): return stock_cmd(s, shop, cmd, arg)
     if cmd == "/today": return summary_msg(s, shop.id, datetime.now(PP).date())
     return T["agreed"]
