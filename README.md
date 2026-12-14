@@ -25,27 +25,84 @@ This is a student project and pitch prototype. It is not legal, tax or accountin
 
 A modular monolith in one FastAPI process. Modules are plain Python files; split into services only when load or team size demands it.
 
+```mermaid
+flowchart TD
+    TG["Merchant<br/>(Telegram)"]
+    WEB["Merchant<br/>(browser dashboard)"]
+    TGAPI["Telegram API<br/>sendMessage / sendDocument"]
+
+    subgraph APP["FastAPI app (one process, app/)"]
+        direction TB
+        HOOK["POST /telegram<br/>secret header check"]
+        REST["REST + static dashboard<br/>/ingest /summary /stock /forecast<br/>/invoice/id.pdf /export.csv"]
+        MAIN["main.py<br/>bot commands, ledger, consent"]
+        VER["verify.py<br/>screenshot fraud check"]
+        INS["insights.py<br/>forecast, stock-out, anomaly, digest"]
+        REC["receipts.py<br/>receipt OCR, expenses, profit"]
+        INV["invoice.py<br/>Khmer PDF"]
+        LOOP["Background loop<br/>daily summary (SUMMARY_HOUR, UTC+7)<br/>weekly digest (Sunday)"]
+        OCR["Tesseract OCR<br/>(khm + eng)"]
+    end
+
+    DB[("SQLAlchemy<br/>SQLite dev / PostgreSQL Docker")]
+
+    TG -->|webhook| HOOK
+    WEB -->|Bearer key| REST
+    HOOK --> MAIN
+    REST --> MAIN
+    MAIN --> VER
+    MAIN --> INS
+    MAIN --> REC
+    MAIN --> INV
+    VER --> OCR
+    REC --> OCR
+    MAIN --> DB
+    VER --> DB
+    INS --> DB
+    REC --> DB
+    INV --> DB
+    LOOP --> INS
+    LOOP --> MAIN
+    MAIN -->|replies, PDFs| TGAPI
+    LOOP -->|summaries| TGAPI
+    TGAPI --> TG
 ```
-Merchant (Telegram)                      Merchant (browser)
-        |  webhook                               |  Bearer key
-        v                                        v
-  POST /telegram  ---------->  FastAPI app (app/main.py)  <---------  REST: /ingest /summary /stock
-        |                              |                              /forecast /invoice/{id}.pdf
-        |             +----------------+-----------------+            /export.csv  and static dashboard
-        |             |                |                 |
-        |        Ledger/Bot       verify.py          insights.py
-        |       (main.py)       (screenshot        (forecast, stock-out,
-        |                        fraud check)         anomaly, digest)
-        |             |                |                 |
-        |        invoice.py        receipts.py           |
-        |        (PDF, Khmer      (receipt OCR,          |
-        |         font)            expenses, profit)     |
-        |             +----------------+-----------------+
-        v                              v
-  Telegram API  <----------   SQLAlchemy  -->  SQLite (dev) / PostgreSQL (Docker)
-  (sendMessage,                     
-   sendDocument)            Background loop: daily summary at SUMMARY_HOUR (Asia/Phnom_Penh, UTC+7),
-                            weekly insights digest on Sundays
+
+Payment to sale, the core flow:
+
+```mermaid
+sequenceDiagram
+    participant S as Payment source
+    participant API as POST /ingest
+    participant L as Ledger (main.py)
+    participant DB as Database
+    participant B as Telegram bot
+    S->>API: external_ref, amount, currency
+    API->>L: check shop and consent
+    L->>DB: insert payment_event + sale (unique shop, source, ref)
+    alt duplicate
+        DB-->>L: constraint violation
+        L-->>API: duplicate = true (no new sale)
+    else new
+        DB-->>L: saved
+        L->>B: instant Khmer confirmation
+    end
+```
+
+Screenshot check:
+
+```mermaid
+flowchart LR
+    P["Photo from cashier"] --> Q{"Caption starts<br/>with /receipt?"}
+    Q -->|no| V["verify.py"]
+    Q -->|yes| R["receipts.py"]
+    V --> V1["OCR + pHash"] --> V2{"Rules"}
+    V2 -->|"matching unused event"| OK["Verified"]
+    V2 -->|"no event yet"| RV["Needs review"]
+    V2 -->|"image reused, event used, amount differs"| SU["Could not verify"]
+    R --> R1["OCR + parse<br/>total, date, supplier"] --> C["Confirmation card"]
+    C -->|Confirm| E["Expense saved"]
+    C -->|"Edit / Cancel"| C
 ```
 
 **Key decisions**
