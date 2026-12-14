@@ -1,0 +1,22 @@
+<!doctype html><html lang="km"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KhmerBooks</title>
+<style>body{font:16px system-ui,"Noto Sans Khmer",sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem}
+.bar{background:#2a7;height:18px;margin:2px 0}.row{display:flex;gap:8px;align-items:center}.row span{width:90px}</style>
+<h1>KhmerBooks</h1>
+<p><input id=k placeholder="កូដផ្ទាំងគ្រប់គ្រង (/key ក្នុង Telegram)" size=40> <button onclick="go()">បើក</button> <a id=csv href=# onclick="dl();return false">CSV</a></p>
+<div id=out></div><h2>ស្តុក</h2><div id=stock></div>
+<script>
+const $=id=>document.getElementById(id), H=()=>({Authorization:'Bearer '+$('k').value});
+const f=(m,c)=>c=='USD'?(m/100).toFixed(2):Math.round(m/100).toLocaleString();
+async function go(){const o=[];
+ for(let i=6;i>=0;i--){const d=new Date(Date.now()+7*36e5-i*864e5).toISOString().slice(0,10);
+  const r=await fetch('/summary?day='+d,{headers:H()});if(!r.ok){$('out').textContent='កូដមិនត្រឹមត្រូវ';return}
+  o.push(await r.json())}
+ const st=await (await fetch('/stock',{headers:H()})).json();
+ $('stock').innerHTML=st.map(p=>`<div style="${p.low?'color:#c00;font-weight:600':''}">${p.low?'⚠ ':''}${p.name.replace(/</g,'&lt;')}: ${p.qty}</div>`).join('')||'—';
+ const max=Math.max(1,...o.map(x=>x.totals.KHR||0));
+ $('out').innerHTML=o.map(x=>`<div class=row><span>${x.date.slice(5)}</span><div class=bar style="width:${(x.totals.KHR||0)/max*300}px"></div>
+  ${Object.entries(x.totals).map(([c,t])=>f(t,c)+' '+c).join(' · ')||'—'} (${x.count})</div>`).join('')}
+async function dl(){const r=await fetch('/export.csv',{headers:H()});const a=document.createElement('a');
+ a.href=URL.createObjectURL(await r.blob());a.download='sales.csv';a.click()}
+</script></html>
