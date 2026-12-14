@@ -1,6 +1,7 @@
 import os
 from datetime import datetime, timezone, timedelta
-from sqlalchemy import create_engine, String, Integer, ForeignKey, DateTime, UniqueConstraint, Text
+from datetime import date as Date
+from sqlalchemy import create_engine, Date as SADate, String, Integer, ForeignKey, DateTime, UniqueConstraint, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 PP = timezone(timedelta(hours=7))  # Cambodia has no DST
@@ -92,6 +93,22 @@ class VerificationRequest(Base):
     matched_event_id: Mapped[int | None] = mapped_column(ForeignKey("payment_events.id"), nullable=True)
     label: Mapped[str | None] = mapped_column(String(10), nullable=True)  # genuine | fake (merchant feedback)
     rules_version: Mapped[str] = mapped_column(String(10), default="r1")
+
+class Expense(Base):
+    """Receipt -> pending card -> confirmed expense. Raw image is not stored: only phash + fields + edit trail."""
+    __tablename__ = "expenses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id"), index=True)
+    phash: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    supplier: Mapped[str] = mapped_column(String(100), default="")
+    date: Mapped[Date | None] = mapped_column(SADate, nullable=True)
+    category: Mapped[str] = mapped_column(String(12), default="stock")
+    currency: Mapped[str] = mapped_column(String(3), default="KHR")
+    total: Mapped[int | None] = mapped_column(Integer, nullable=True)  # minor units (x100)
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | confirmed | cancelled
+    extracted: Mapped[str] = mapped_column(Text, default="{}")  # what OCR proposed
+    edits: Mapped[str] = mapped_column(Text, default="[]")  # owner corrections (audit trail)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"

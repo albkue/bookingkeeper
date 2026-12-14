@@ -9,8 +9,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select, delete, func
 from sqlalchemy.exc import IntegrityError
-from . import db, invoice, verify, insights
-from .db import VerificationRequest, Invoice, Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
+from . import db, invoice, verify, insights, receipts
+from .db import Expense, VerificationRequest, Invoice, Shop, Consent, PaymentEvent, Sale, AuditLog, Product, SaleItem, PP
 
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TG_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
@@ -45,6 +45,13 @@ T = {
     "label_ok": "បានកត់ត្រាមតិរបស់អ្នក",
     "ins_on": "បើកសេចក្តីសង្ខេបប្រចាំសប្តាហ៍ (រាល់ថ្ងៃអាទិត្យ)។ /insights ដើម្បីមើលឥឡូវ",
     "ins_off": "បានបិទសេចក្តីសង្ខេបប្រចាំសប្តាហ៍",
+    "agreed_rcpt": "បានយល់ព្រមឱ្យស្កេនវិក្កយបត្រ។ ផ្ញើរូបថតជាមួយចំណងជើង /receipt  វិក្កយបត្រនឹងមិនត្រូវរក្សាទុកទេ លុះត្រាតែអ្នកបញ្ជាក់",
+    "need_rcpt": "សូមផ្ញើ /agreereceipts ជាមុនសិន",
+    "no_pending": "គ្មានវិក្កយបត្រដែលរង់ចាំការបញ្ជាក់",
+    "saved": "✅ បានរក្សាទុកជាចំណាយ",
+    "cancelled": "បានបោះបង់",
+    "c_dup": "មិនបានរក្សាទុក: ស្រដៀងនឹងវិក្កយបត្រដែលមានរួចហើយ",
+    "c_no_total": "សូមកំណត់ចំនួនសរុបជាមុន: /edit total 12000",
     "deleted": "ទិន្នន័យត្រូវបានលុបរួចរាល់",
 }
 
@@ -209,7 +216,7 @@ def export(shop: Shop = Depends(auth)):
 
 def delete_shop(s, shop_id):
     s.execute(delete(SaleItem).where(SaleItem.sale_id.in_(select(Sale.id).where(Sale.shop_id == shop_id))))
-    for m in (VerificationRequest, Invoice, Sale, Product, PaymentEvent, Consent): s.execute(delete(m).where(m.shop_id == shop_id))
+    for m in (Expense, VerificationRequest, Invoice, Sale, Product, PaymentEvent, Consent): s.execute(delete(m).where(m.shop_id == shop_id))
     s.execute(delete(Shop).where(Shop.id == shop_id))
     s.execute(delete(AuditLog).where(AuditLog.shop_id == shop_id))
     audit(s, None, "shop_deleted")  # non-personal record only. ponytail: immediate hard delete; add soft-delete window if required
@@ -272,6 +279,10 @@ def handle(s, uid: int, text: str) -> str:
         if not has_consent(s, shop.id, "screenshots"):
             s.add(Consent(shop_id=shop.id, scope="screenshots")); audit(s, shop.id, "consent_screenshots")
         return T["agreed_shots"]
+    if cmd == "/agreereceipts":
+        if not has_consent(s, shop.id, "receipts"):
+            s.add(Consent(shop_id=shop.id, scope="receipts")); audit(s, shop.id, "consent_receipts")
+        return T["agreed_rcpt"]
     if cmd == "/key": return T["key"].format(k=shop.api_key)
     if cmd == "/delete":
         if uid not in PENDING_DELETE:
@@ -286,6 +297,14 @@ def handle(s, uid: int, text: str) -> str:
         except (IndexError, ValueError): return T["bad"]
         s.add(Sale(shop_id=shop.id, amount=minor, currency=cur, method="cash")); audit(s, shop.id, "cash_sale")
         return T["cash"].format(amt=fmt(minor, cur), cur=cur)
+    if cmd == "/profit": return receipts.profit_text(receipts.profit(s, shop.id, datetime.now(PP).date()))
+    if cmd == "/edit":
+        exp = s.scalar(select(Expense).where(Expense.shop_id == shop.id, Expense.status == "pending").order_by(Expense.id.desc()).limit(1))
+        if not exp: return T["no_pending"]
+        field, _, val = arg.partition(" ")
+        try: receipts.apply_edit(exp, field.lower(), val.strip())
+        except (ValueError, IndexError): return T["bad"]
+        return receipts.card(exp, [])
     if cmd == "/insights":
         if arg == "on":
             if not has_consent(s, shop.id, "insights"): s.add(Consent(shop_id=shop.id, scope="insights"))
@@ -308,6 +327,22 @@ def check_photo(s, uid: int, image: bytes, caption: str):
     req = verify.verify(s, shop, image, expected); audit(s, shop.id, "verify", f"{req.id}:{req.verdict}:{req.rules_version}")
     return verify.message(req), [("✅ ពិតប្រាកដ", f"lbl:genuine:{req.id}"), ("❌ ក្លែងក្លាយ", f"lbl:fake:{req.id}")]
 
+def check_receipt(s, uid: int, image: bytes):
+    shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
+    if not shop: return T["noshop"], None
+    if not has_consent(s, shop.id, "receipts"): return T["need_rcpt"], None
+    exp, warn = receipts.process(s, shop, image); audit(s, shop.id, "receipt_scanned", str(exp.id))
+    return receipts.card(exp, warn), [("✅ បញ្ជាក់", f"exp:ok:{exp.id}"), ("🗑 បោះបង់", f"exp:no:{exp.id}")]
+
+def exp_action(s, uid: int, action: str, exp_id: int) -> str:
+    shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
+    exp = shop and s.scalar(select(Expense).where(Expense.id == exp_id, Expense.shop_id == shop.id))
+    if not exp or exp.status != "pending": return T["no_pending"]
+    if action == "no": exp.status = "cancelled"; return T["cancelled"]
+    err = receipts.confirm(s, exp)
+    if err: return T["c_" + err]
+    audit(s, shop.id, "expense_confirmed", str(exp.id)); return T["saved"]
+
 def set_label(s, uid: int, label: str, req_id: int) -> str:
     shop = s.scalar(select(Shop).where(Shop.owner_telegram_id == uid))
     req = shop and s.scalar(select(VerificationRequest).where(VerificationRequest.id == req_id, VerificationRequest.shop_id == shop.id))
@@ -320,9 +355,10 @@ async def telegram(req: Request, x_telegram_bot_api_secret_token: str = Header("
         raise HTTPException(403)
     upd = await req.json()
     if cb := upd.get("callback_query"):
-        try: _, label, rid = cb["data"].split(":"); rid = int(rid)
+        try: kind, arg, rid = cb["data"].split(":"); rid = int(rid)
         except (ValueError, KeyError): return {"ok": True}
-        with db.Session() as s: reply = set_label(s, cb["from"]["id"], label, rid); s.commit()
+        with db.Session() as s:
+            reply = exp_action(s, cb["from"]["id"], arg, rid) if kind == "exp" else set_label(s, cb["from"]["id"], arg, rid); s.commit()
         await tg_send(cb["message"]["chat"]["id"], reply)
         return {"ok": True}
     m = upd.get("message") or {}
@@ -330,8 +366,12 @@ async def telegram(req: Request, x_telegram_bot_api_secret_token: str = Header("
     chat, uid = m["chat"]["id"], m["from"]["id"]
     if m.get("photo"):
         img = await tg_download(m["photo"][-1]["file_id"])
+        cap = m.get("caption", "")
         with db.Session() as s:
-            text, buttons = check_photo(s, uid, img, m.get("caption", "")) if img else (T["bad"], None); s.commit()
+            if not img: text, buttons = T["bad"], None
+            elif cap.strip().lower().startswith("/receipt"): text, buttons = check_receipt(s, uid, img)
+            else: text, buttons = check_photo(s, uid, img, cap)
+            s.commit()
         await tg_send(chat, text, buttons)
         return {"ok": True}
     if not m.get("text"): return {"ok": True}
